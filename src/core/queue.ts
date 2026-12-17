@@ -1,8 +1,9 @@
 import type { IStorageDriver } from '../drivers/IStorageDriver';
 import type { QueueItem } from '../types';
+import { withLock } from './lock';
 
-const QUEUE_KEY = 'asyncstorage::__queue__';
-const MAX_RETRIES = 5;
+export const QUEUE_KEY = 'asyncstorage::__queue__';
+export const MAX_RETRIES = 5;
 
 export class Queue {
   private items: QueueItem[] = [];
@@ -11,11 +12,17 @@ export class Queue {
   constructor(private readonly driver: IStorageDriver) {}
 
   async load(): Promise<void> {
-    try {
-      const raw = await this.driver.get(QUEUE_KEY);
-      this.items = raw ? (JSON.parse(raw) as QueueItem[]) : [];
-    } catch {
-      this.items = [];
+    const raw = await this.driver.get(QUEUE_KEY);
+    if (raw) {
+      try {
+        // Synced items are history only; drop them so the queue cannot grow forever.
+        this.items = (JSON.parse(raw) as QueueItem[]).filter((item) => !item.synced);
+      } catch (error) {
+        // Keep the unreadable data instead of overwriting it with an empty queue.
+        console.warn('[async-storage-sync] Queue data is corrupted; backed up to', `${QUEUE_KEY}.corrupt`, error);
+        await this.driver.set(`${QUEUE_KEY}.corrupt`, raw);
+        this.items = [];
+      }
     }
     this.loaded = true;
   }
@@ -35,8 +42,8 @@ export class Queue {
     return this.getPending().filter((item) => item.key === collectionName);
   }
 
-  getPendingForRecord(recordId: string): QueueItem | undefined {
-    return this.getPending().find((item) => item.recordId === recordId);
+  getPendingForRecord(collectionName: string, recordId: string): QueueItem | undefined {
+    return this.getPending().find((item) => item.key === collectionName && item.recordId === recordId);
   }
 
   getAll(): QueueItem[] {
@@ -59,6 +66,7 @@ export class Queue {
     const item = this.items.find((entry) => entry.id === itemId);
     if (item) {
       item.retries += 1;
+      item.lastAttemptTs = Date.now();
     }
     await this.persist();
   }
@@ -69,13 +77,24 @@ export class Queue {
     await this.persist();
   }
 
+  /** Remove queue items of one record, e.g. when the record is deleted or replaced. */
+  async removeForRecord(collectionName: string, recordId: string, onlyUnsynced = false): Promise<void> {
+    this.assertLoaded();
+    this.items = this.items.filter(
+      (entry) =>
+        !(entry.key === collectionName && entry.recordId === recordId && (!onlyUnsynced || !entry.synced))
+    );
+    await this.persist();
+  }
+
   async clear(): Promise<void> {
     this.items = [];
     await this.persist();
   }
 
-  private async persist(): Promise<void> {
-    await this.driver.set(QUEUE_KEY, JSON.stringify(this.items));
+  private persist(): Promise<void> {
+    // Serialized: the snapshot is taken inside the lock, so writes land in order.
+    return withLock(QUEUE_KEY, () => this.driver.set(QUEUE_KEY, JSON.stringify(this.items)));
   }
 
   private assertLoaded(): void {

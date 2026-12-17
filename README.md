@@ -82,6 +82,7 @@ initSyncQueue({
   onSyncSuccess: 'delete',
   ttl: 7 * 24 * 60 * 60 * 1000,
   duplicateStrategy: 'append',
+  debug: false, // true = log sync activity with console.log
 
   idResolver: (item) => String(item.id ?? ''),
   payloadTransformer: (payload) => payload,
@@ -169,7 +170,11 @@ queue.onStorageFull(() => {
 
 - `payloadTransformer` receives only your payload (`record.data`), not metadata.
 - Queue payload and collection records are persisted across app restarts.
-- Max 5 retries per record with exponential backoff for 5xx errors.
+- Server errors (5xx) and 408/425/429 are retried up to 5 times with exponential backoff counted from the last attempt. After that the record is marked `failed` and is queued again on the next app launch.
+- Other 4xx responses are permanent: the record is marked `failed` (and queued again on the next launch).
+- 401/403 never drop data. `onAuthError` fires, the flush stops (`status: 'auth-error'` in the result) and the items stay queued. Fix the credentials and flush again.
+- Synced queue entries are cleared on the next launch. With `onSyncSuccess: 'ttl'`, expired records are deleted at startup, so the TTL survives app restarts.
+- `deleteById` and `deleteCollection` also remove the matching queued uploads. `destroy()` removes only this library's keys.
 - `getSyncQueue()` throws if not initialized yet; use `ensureInitialized(config)` for boot-safe access.
 - `ensureInitialized()` without config works only after first init; otherwise pass config.
 

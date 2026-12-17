@@ -13,8 +13,10 @@ import type {
   StorageFullCallback,
   DuplicateStrategy,
 } from '../types';
-import { Queue } from './queue';
+import { Queue, QUEUE_KEY } from './queue';
 import { SyncEngine } from './sync-engine';
+import { STORAGE_PREFIX, collectionKey, readCollection, updateCollection } from './collections';
+import { log, setDebug } from './log';
 
 function generateId(): string {
   return 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, (char) => {
@@ -24,10 +26,6 @@ function generateId(): string {
   });
 }
 
-function collectionKey(name: string): string {
-  return `asyncstorage::${name}`;
-}
-
 const DEFAULTS = {
   autoSync: true,
   syncOnSave: false,
@@ -35,6 +33,7 @@ const DEFAULTS = {
   onSyncSuccess: 'keep' as const,
   ttl: 7 * 24 * 60 * 60 * 1000,
   duplicateStrategy: 'append' as const,
+  debug: false,
 };
 
 function resolveRecordId(
@@ -81,17 +80,20 @@ export class AsyncStorageSync {
       onSyncSuccess: DEFAULTS.onSyncSuccess,
       ttl: DEFAULTS.ttl,
       duplicateStrategy: DEFAULTS.duplicateStrategy,
+      debug: DEFAULTS.debug,
       ...config,
     };
+    setDebug(fullConfig.debug);
 
     const instance = new AsyncStorageSync(fullConfig, driver);
     await instance.queue.load();
+    await instance.engine.sweepExpired();
     await instance.requeueFailed();
     if (fullConfig.autoSync) {
-      console.log('[AsyncStorageSync] autoSync enabled — starting sync engine');
+      log('[AsyncStorageSync] autoSync enabled — starting sync engine');
       instance.engine.start();
     } else {
-      console.log('[AsyncStorageSync] autoSync disabled — call flushWithResult() or syncWithResult(collection) manually');
+      log('[AsyncStorageSync] autoSync disabled — call flushWithResult() or syncWithResult(collection) manually');
     }
 
     AsyncStorageSync.instance = instance;
@@ -135,47 +137,38 @@ export class AsyncStorageSync {
 
     const type = options.type ?? name;
 
-    const records = await this.getCollection<T>(name);
+    let record!: StoredRecord<T>;
+    let replaced = false;
 
-    if (strategy === 'overwrite') {
-      const existingIndex = records.findIndex((record) => record.meta.type === type);
-      if (existingIndex !== -1) {
-        const existing = records[existingIndex];
-        const updated: StoredRecord<T> = {
+    try {
+      await updateCollection(this.driver, name, (records) => {
+        if (strategy === 'overwrite') {
+          const existingIndex = records.findIndex((entry) => entry.meta.type === type);
+          if (existingIndex !== -1) {
+            const existing = records[existingIndex];
+            record = {
+              meta: { ...existing.meta, ts: Date.now(), synced: 'pending', type, expiresAt: undefined },
+              data,
+            };
+            records[existingIndex] = record as StoredRecord;
+            replaced = true;
+            return records;
+          }
+        }
+
+        record = {
           meta: {
-            ...existing.meta,
+            id: resolveRecordId(data, this.config.idResolver),
             ts: Date.now(),
             synced: 'pending',
             type,
+            retries: 0,
           },
           data,
         };
-
-        records[existingIndex] = updated;
-        await this.saveCollection(name, records);
-        await this.enqueueRecord(name, updated, options);
-        if (this.config.syncOnSave) {
-          this.engine.triggerFlushSoon();
-        }
-        return updated;
-      }
-    }
-
-    const record: StoredRecord<T> = {
-      meta: {
-        id: resolveRecordId(data, this.config.idResolver),
-        ts: Date.now(),
-        synced: 'pending',
-        type,
-        retries: 0,
-      },
-      data,
-    };
-
-    records.push(record);
-
-    try {
-      await this.saveCollection(name, records);
+        records.push(record as StoredRecord);
+        return records;
+      });
     } catch (error) {
       if (String(error).includes('STORAGE_FULL')) {
         this.engine.emitStorageFull();
@@ -184,6 +177,8 @@ export class AsyncStorageSync {
       throw error;
     }
 
+    // The old version of a replaced record must not be sent as well.
+    if (replaced) await this.queue.removeForRecord(name, record.meta.id, true);
     await this.enqueueRecord(name, record, options);
     if (this.config.syncOnSave) {
       this.engine.triggerFlushSoon();
@@ -223,15 +218,15 @@ export class AsyncStorageSync {
   }
 
   async deleteById(name: string, id: string): Promise<void> {
-    const records = await this.getCollection(name);
-    await this.saveCollection(
-      name,
-      records.filter((record) => record.meta.id !== id)
-    );
+    await updateCollection(this.driver, name, (records) => records.filter((record) => record.meta.id !== id));
+    await this.queue.removeForRecord(name, id);
   }
 
   async deleteCollection(name: string): Promise<void> {
     await this.driver.remove(collectionKey(name));
+    for (const item of this.queue.getAll().filter((entry) => entry.key === name)) {
+      await this.queue.remove(item.id);
+    }
   }
 
   async syncWithResult<T extends Record<string, unknown> = Record<string, unknown>>(
@@ -246,8 +241,8 @@ export class AsyncStorageSync {
     return this.engine.flushCollectionsWithResult(names);
   }
 
-  async syncById(_name: string, id: string): Promise<void> {
-    await this.engine.flushRecord(id);
+  async syncById(name: string, id: string): Promise<void> {
+    await this.engine.flushRecord(name, id);
   }
 
   async flushWithResult<T extends Record<string, unknown> = Record<string, unknown>>(): Promise<
@@ -271,41 +266,40 @@ export class AsyncStorageSync {
    */
   async requeueFailed(): Promise<void> {
     const allKeys = await this.driver.getAllKeys();
-    const collectionKeys = allKeys.filter((k) => k.startsWith('asyncstorage::') && k !== 'asyncstorage::sync_queue');
+    const collectionKeys = allKeys.filter(
+      (key) => key.startsWith(STORAGE_PREFIX) && key !== QUEUE_KEY && !key.startsWith(`${QUEUE_KEY}.`)
+    );
 
     let total = 0;
     for (const storageKey of collectionKeys) {
-      const collectionName = storageKey.replace('asyncstorage::', '');
-      const raw = await this.driver.get(storageKey);
-      if (!raw) continue;
+      const collectionName = storageKey.slice(STORAGE_PREFIX.length);
+      const toEnqueue: QueueItem[] = [];
 
-      const records: StoredRecord[] = JSON.parse(raw);
-      const failed = records.filter((r) => r.meta.synced === 'failed');
+      await updateCollection(this.driver, collectionName, (records) => {
+        if (!Array.isArray(records)) return undefined;
+        const failed = records.filter((record) => record?.meta?.synced === 'failed');
+        for (const record of failed) {
+          toEnqueue.push({
+            id: generateId(),
+            key: collectionName,
+            recordId: record.meta.id,
+            payload: JSON.stringify({ ...record, meta: { ...record.meta, synced: 'pending' } }),
+            endpoint: this.config.endpoint,
+            ts: Date.now(),
+            retries: 0,
+            synced: false,
+          });
+          record.meta.synced = 'pending';
+        }
+        return failed.length > 0 ? records : undefined;
+      });
 
-      for (const record of failed) {
-        const queueItem: QueueItem = {
-          id: generateId(),
-          key: collectionName,
-          recordId: record.meta.id,
-          payload: JSON.stringify(record),
-          endpoint: this.config.endpoint,
-          ts: Date.now(),
-          retries: 0,
-          synced: false,
-        };
-        await this.queue.enqueue(queueItem);
-        // Reset status to pending
-        record.meta.synced = 'pending';
-        total++;
-      }
-
-      if (failed.length > 0) {
-        await this.driver.set(storageKey, JSON.stringify(records));
-      }
+      for (const item of toEnqueue) await this.queue.enqueue(item);
+      total += toEnqueue.length;
     }
 
     if (total > 0) {
-      console.log(`[AsyncStorageSync] ♻️ Re-enqueued ${total} previously failed record(s) for retry`);
+      log(`[AsyncStorageSync] Re-enqueued ${total} previously failed record(s) for retry`);
     }
   }
 
@@ -328,18 +322,14 @@ export class AsyncStorageSync {
   async destroy(): Promise<void> {
     this.engine.stop();
     await this.queue.clear();
-    await this.driver.clear();
+    // Only this library's keys: the app's own AsyncStorage data must survive.
+    for (const key of await this.driver.getAllKeys()) {
+      if (key.startsWith(STORAGE_PREFIX)) await this.driver.remove(key);
+    }
     AsyncStorageSync.instance = null;
   }
 
-  private async getCollection<T extends Record<string, unknown>>(
-    name: string
-  ): Promise<StoredRecord<T>[]> {
-    const raw = await this.driver.get(collectionKey(name));
-    return raw ? (JSON.parse(raw) as StoredRecord<T>[]) : [];
-  }
-
-  private async saveCollection(name: string, records: StoredRecord[]): Promise<void> {
-    await this.driver.set(collectionKey(name), JSON.stringify(records));
+  private getCollection<T extends Record<string, unknown>>(name: string): Promise<StoredRecord<T>[]> {
+    return readCollection<T>(this.driver, name);
   }
 }

@@ -198,7 +198,7 @@ describe('AsyncStorageSync', () => {
       })
       .mockResolvedValueOnce({
         ok: false,
-        status: 401,
+        status: 404,
       })
       .mockResolvedValueOnce({
         ok: false,
@@ -256,7 +256,7 @@ describe('AsyncStorageSync', () => {
     expect(store.getQueue()[0]?.synced).toBe(true);
   });
 
-  it('fires onAuthError for 401 and marks record as failed', async () => {
+  it('fires onAuthError for 401 and keeps the record queued for retry', async () => {
     vi.stubGlobal(
       'fetch',
       vi.fn(async () => ({
@@ -280,8 +280,8 @@ describe('AsyncStorageSync', () => {
     const failed = await store.getById<{ amount: number }>('invoices', record.meta.id);
     expect(onAuthError).toHaveBeenCalledTimes(1);
     expect(onAuthError).toHaveBeenCalledWith(401, expect.objectContaining({ recordId: record.meta.id }));
-    expect(failed?.meta.synced).toBe('failed');
-    expect(store.getQueue()).toHaveLength(0);
+    expect(failed?.meta.synced).toBe('pending');
+    expect(store.getQueue()).toHaveLength(1);
   });
 
   it('syncById only syncs the targeted record', async () => {
@@ -424,5 +424,192 @@ describe('AsyncStorageSync', () => {
     const headers = fetchMock.mock.calls[0][1]?.headers as Record<string, string>;
     expect(headers['x-api-key']).toBe('custom-key');
     expect(headers.Authorization).toBe('Token abc123');
+  });
+
+  describe('regressions', () => {
+    const baseConfig = {
+      driver: 'asyncstorage' as const,
+      serverUrl: 'https://api.example.com',
+      credentials: { apiKey: 'k' },
+      autoSync: false,
+    };
+
+    const reopen = () => {
+      (AsyncStorageSync as unknown as { instance: null }).instance = null;
+    };
+
+    it('init succeeds again when the queue already has items', async () => {
+      const first = await AsyncStorageSync.init(baseConfig);
+      await first.save('invoices', { id: '1' });
+      reopen();
+
+      const second = await AsyncStorageSync.init(baseConfig);
+      expect(second.getQueue()).toHaveLength(1);
+    });
+
+    it('requeues records that failed permanently on a previous launch', async () => {
+      vi.stubGlobal('fetch', vi.fn(async () => ({ ok: false, status: 422 })));
+      const first = await AsyncStorageSync.init(baseConfig);
+      const record = await first.save('invoices', { id: '1' });
+      await first.flushWithResult();
+      expect((await first.getById('invoices', record.meta.id))?.meta.synced).toBe('failed');
+      expect(first.getQueue()).toHaveLength(0);
+      reopen();
+
+      const second = await AsyncStorageSync.init(baseConfig);
+      expect(second.getQueue()).toHaveLength(1);
+      expect((await second.getById('invoices', record.meta.id))?.meta.synced).toBe('pending');
+    });
+
+    it('stops the flush after an auth error and keeps every item', async () => {
+      const fetchMock = vi.fn(async () => ({ ok: false, status: 401 }));
+      vi.stubGlobal('fetch', fetchMock);
+      const store = await AsyncStorageSync.init(baseConfig);
+      await store.save('invoices', { id: '1' });
+      await store.save('invoices', { id: '2' });
+
+      const result = await store.flushWithResult();
+
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      expect(result.items[0].status).toBe('auth-error');
+      expect(store.getQueue()).toHaveLength(2);
+    });
+
+    it('syncs queued items after the auth problem is fixed', async () => {
+      const fetchMock = vi.fn().mockResolvedValueOnce({ ok: false, status: 401 }).mockResolvedValue({ ok: true, status: 200 });
+      vi.stubGlobal('fetch', fetchMock);
+      const store = await AsyncStorageSync.init(baseConfig);
+      await store.save('invoices', { id: '1' });
+
+      await store.flushWithResult();
+      const second = await store.flushWithResult();
+
+      expect(second.synced).toBe(1);
+    });
+
+    it('does not lose records on concurrent saves to one collection', async () => {
+      const store = await AsyncStorageSync.init(baseConfig);
+      await Promise.all([1, 2, 3, 4, 5].map((n) => store.save('invoices', { id: String(n) })));
+
+      expect(await store.getAll('invoices')).toHaveLength(5);
+      expect(store.getQueue()).toHaveLength(5);
+    });
+
+    it.each([408, 425, 429])('retries on HTTP %i instead of failing permanently', async (status) => {
+      vi.stubGlobal('fetch', vi.fn(async () => ({ ok: false, status })));
+      const store = await AsyncStorageSync.init(baseConfig);
+      const record = await store.save('invoices', { id: '1' });
+
+      const result = await store.flushWithResult();
+
+      expect(result.items[0].status).toBe('retried');
+      expect(store.getQueue()[0].retries).toBe(1);
+      expect((await store.getById('invoices', record.meta.id))?.meta.synced).toBe('pending');
+    });
+
+    it('marks the record failed once retries are used up', async () => {
+      vi.useFakeTimers();
+      try {
+        vi.stubGlobal('fetch', vi.fn(async () => ({ ok: false, status: 503 })));
+        const store = await AsyncStorageSync.init(baseConfig);
+        const record = await store.save('invoices', { id: '1' });
+
+        for (let i = 0; i < 5; i++) {
+          await store.flushWithResult();
+          vi.advanceTimersByTime(60_000);
+        }
+
+        expect(store.getQueue()).toHaveLength(0);
+        expect((await store.getById('invoices', record.meta.id))?.meta.synced).toBe('failed');
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it('counts backoff from the last attempt, not from when the item was created', async () => {
+      vi.useFakeTimers();
+      try {
+        const fetchMock = vi.fn(async () => ({ ok: false, status: 503 }));
+        vi.stubGlobal('fetch', fetchMock);
+        const store = await AsyncStorageSync.init(baseConfig);
+        await store.save('invoices', { id: '1' });
+
+        vi.advanceTimersByTime(10 * 60_000); // item is old
+        await store.flushWithResult(); // fails, retries = 1
+        const again = await store.flushWithResult(); // immediately after: must wait
+
+        expect(again.items[0].status).toBe('deferred-backoff');
+        expect(fetchMock).toHaveBeenCalledTimes(1);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it('deleteById also drops the queued upload', async () => {
+      const store = await AsyncStorageSync.init(baseConfig);
+      const record = await store.save('invoices', { id: '1' });
+
+      await store.deleteById('invoices', record.meta.id);
+
+      expect(store.getQueue()).toHaveLength(0);
+    });
+
+    it('overwrite replaces the queued upload instead of adding a second one', async () => {
+      const store = await AsyncStorageSync.init({ ...baseConfig, duplicateStrategy: 'overwrite' });
+      await store.save('invoices', { amount: 1 }, { type: 'invoice' });
+      await store.save('invoices', { amount: 2 }, { type: 'invoice' });
+
+      const queue = store.getQueue();
+      expect(queue).toHaveLength(1);
+      expect(JSON.parse(queue[0].payload).data.amount).toBe(2);
+    });
+
+    it('syncById only matches the given collection', async () => {
+      const fetchMock = vi.fn(async () => ({ ok: true, status: 200 }));
+      vi.stubGlobal('fetch', fetchMock);
+      const store = await AsyncStorageSync.init({ ...baseConfig, idResolver: () => 'same-id' });
+      await store.save('a', { x: 1 });
+      await store.save('b', { x: 2 });
+
+      await store.syncById('b', 'same-id');
+
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      expect(store.getQueue().filter((item) => !item.synced).map((item) => item.key)).toEqual(['a']);
+    });
+
+    it('keeps unreadable queue data in a backup key instead of erasing it', async () => {
+      memoryStorage.data.set('asyncstorage::__queue__', '{not json');
+
+      const store = await AsyncStorageSync.init(baseConfig);
+
+      expect(store.getQueue()).toHaveLength(0);
+      expect(memoryStorage.data.get('asyncstorage::__queue__.corrupt')).toBe('{not json');
+    });
+
+    it('destroy only removes this library keys', async () => {
+      memoryStorage.data.set('app-own-key', 'keep me');
+      const store = await AsyncStorageSync.init(baseConfig);
+      await store.save('invoices', { id: '1' });
+
+      await store.destroy();
+
+      expect(memoryStorage.data.get('app-own-key')).toBe('keep me');
+      expect([...memoryStorage.data.keys()].filter((k) => k.startsWith('asyncstorage::'))).toEqual([]);
+    });
+
+    it('deletes expired records on the next launch when onSyncSuccess is ttl', async () => {
+      vi.stubGlobal('fetch', vi.fn(async () => ({ ok: true, status: 200 })));
+      const config = { ...baseConfig, onSyncSuccess: 'ttl' as const, ttl: 1000 };
+      const first = await AsyncStorageSync.init(config);
+      await first.save('invoices', { id: '1' });
+      await first.flushWithResult();
+      expect(await first.getAll('invoices')).toHaveLength(1);
+      reopen();
+
+      await new Promise((resolve) => setTimeout(resolve, 1100));
+      const second = await AsyncStorageSync.init(config);
+
+      expect(await second.getAll('invoices')).toHaveLength(0);
+    });
   });
 });

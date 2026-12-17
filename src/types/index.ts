@@ -30,6 +30,8 @@ export interface InitConfig {
   onSyncSuccess?: OnSyncSuccess;
   ttl?: number;
   duplicateStrategy?: DuplicateStrategy;
+  /** Log sync activity with console.log. Default false. */
+  debug?: boolean;
 }
 
 export type SyncStatus = 'pending' | 'synced' | 'failed';
@@ -40,6 +42,8 @@ export interface RecordMeta {
   synced: SyncStatus;
   type: string;
   retries: number;
+  /** Set when onSyncSuccess is 'ttl': epoch ms after which the record is deleted. */
+  expiresAt?: number;
 }
 
 export interface StoredRecord<T = Record<string, unknown>> {
@@ -55,6 +59,8 @@ export interface QueueItem {
   endpoint: string;
   ts: number;
   retries: number;
+  /** Epoch ms of the last failed attempt; backoff counts from here. */
+  lastAttemptTs?: number;
   synced: boolean;
 }
 
@@ -69,7 +75,8 @@ export type FlushItemStatus =
   | 'failed'
   | 'retried'
   | 'deferred-backoff'
-  | 'network-error';
+  | 'network-error'
+  | 'auth-error';
 
 export interface FlushItemResult<T = Record<string, unknown>> {
   itemId: string;

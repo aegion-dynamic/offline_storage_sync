@@ -1,6 +1,6 @@
 {
   "name": "@aegiondynamic/async-storage-sync",
-  "version": "1.0.13",
+  "version": "1.1.0",
   "description": "Offline-first data layer for React Native with local-first storage and automatic sync",
   "main": "dist/index.js",
   "module": "dist/index.mjs",
@@ -36,11 +36,10 @@
   "devDependencies": {
     "@testing-library/dom": "^10.4.1",
     "@testing-library/react": "^16.3.2",
-    "@testing-library/react-hooks": "^8.0.1",
-    "@types/react": "^18.0.0",
+    "@types/react": "^19.3.4",
     "jsdom": "^28.1.0",
-    "react": "^18.3.1",
-    "react-dom": "^18.3.1",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
     "tsup": "^8.5.1",
     "typescript": "^5.9.3",
     "vitest": "^4.0.18"
